@@ -265,3 +265,125 @@ func TestOutputWritesCompleteRecordsAndFlushes(t *testing.T) {
 		})
 	}
 }
+
+type shortWriter struct{}
+
+func (shortWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	return len(p) - 1, nil
+}
+
+type failingWriter struct {
+	err error
+}
+
+func (w failingWriter) Write([]byte) (int, error) {
+	return 0, w.err
+}
+
+func newWriterForFormat(t *testing.T, format string, out io.Writer, errOut io.Writer) IOutputWriter {
+	t.Helper()
+	w, err := GetOutputWriter(out, errOut, internaldto.OutputContext{
+		RuntimeContext: dto.RuntimeCtx{OutputFormat: format},
+	})
+	if err != nil {
+		t.Fatalf("GetOutputWriter(%q) error = %v", format, err)
+	}
+	return w
+}
+
+func TestGetOutputWriter_DefaultsAndUnknownFormat(t *testing.T) {
+	var out bytes.Buffer
+	w, err := GetOutputWriter(&out, nil, internaldto.OutputContext{
+		RuntimeContext: dto.RuntimeCtx{OutputFormat: "json"},
+	})
+	if err != nil || w == nil {
+		t.Fatalf("GetOutputWriter(nil errWriter) = (%v, %v), want non-nil writer and nil error", w, err)
+	}
+	if _, err := GetOutputWriter(&out, &out, internaldto.OutputContext{
+		RuntimeContext: dto.RuntimeCtx{OutputFormat: "bogus"},
+	}); err == nil {
+		t.Fatal("GetOutputWriter(bogus) = nil error, want error")
+	}
+}
+
+func TestWriteRecord_Errors(t *testing.T) {
+	if err := writeRecord(shortWriter{}, []byte("abc")); !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("writeRecord(shortWriter) = %v, want io.ErrShortWrite", err)
+	}
+	writeErr := errors.New("disk full")
+	if err := writeRecord(failingWriter{err: writeErr}, []byte("abc")); !errors.Is(err, writeErr) {
+		t.Fatalf("writeRecord(failingWriter) = %v, want %v", err, writeErr)
+	}
+}
+
+func TestWriters_WriteError_InlineAndStderr(t *testing.T) {
+	boom := errors.New("boom")
+	formats := []string{"json", "jsonl", "csv", "text", "pptext", "table"}
+
+	for _, format := range formats {
+		t.Run(format+"/inline", func(t *testing.T) {
+			var out, errOut bytes.Buffer
+			w := newWriterForFormat(t, format, &out, &errOut)
+			if err := w.WriteError(boom, "record"); err != nil {
+				t.Fatalf("WriteError(record) error = %v", err)
+			}
+			if !strings.Contains(out.String(), "boom") || errOut.Len() != 0 {
+				t.Fatalf("out=%q errOut=%q, want boom in out only", out.String(), errOut.String())
+			}
+		})
+		t.Run(format+"/stderr", func(t *testing.T) {
+			var out, errOut bytes.Buffer
+			w := newWriterForFormat(t, format, &out, &errOut)
+			if err := w.WriteError(boom, stderrPressentationStr); err != nil {
+				t.Fatalf("WriteError(stderr) error = %v", err)
+			}
+			if !strings.Contains(errOut.String(), "boom") || out.Len() != 0 {
+				t.Fatalf("out=%q errOut=%q, want boom in errOut only", out.String(), errOut.String())
+			}
+		})
+	}
+}
+
+func TestWriters_WriteError_PropagatesHeaderFailure(t *testing.T) {
+	writeErr := errors.New("header write failed")
+	for _, format := range []string{"csv", "text", "pptext"} {
+		t.Run(format, func(t *testing.T) {
+			w := newWriterForFormat(t, format, failingWriter{err: writeErr}, io.Discard)
+			if err := w.WriteError(errors.New("boom"), "record"); !errors.Is(err, writeErr) {
+				t.Fatalf("WriteError() = %v, want %v", err, writeErr)
+			}
+		})
+	}
+}
+
+func TestJSONAndJSONL_MarshalErrors(t *testing.T) {
+	badRows := []map[string]interface{}{{"ch": make(chan int)}}
+
+	jw := &jsonWriter{writer: io.Discard, errWriter: io.Discard}
+	if err := jw.writeRows(badRows); err == nil {
+		t.Fatal("jsonWriter.writeRows(chan) = nil, want marshal error")
+	}
+
+	jlw := &jsonlWriter{writer: io.Discard, errWriter: io.Discard}
+	if err := jlw.writeRows(badRows); err == nil {
+		t.Fatal("jsonlWriter.writeRows(chan) = nil, want marshal error")
+	}
+}
+
+func TestPrettyWriter_FormatsJSONField(t *testing.T) {
+	var out bytes.Buffer
+	w := newWriterForFormat(t, "pptext", &out, io.Discard)
+	columns := newBatchResult(t, 0, 0).GetColumns()
+	stream := &batchedStream{batches: []sqldata.ISQLResult{
+		sqldata.NewSQLResult(columns, 1, 0, []sqldata.ISQLRow{sqldata.NewSQLRow([]interface{}{`{"a":1}`})}),
+	}}
+	if err := w.Write(stream); err != nil {
+		t.Fatalf("prettyWriter.Write() error = %v", err)
+	}
+	if !strings.Contains(out.String(), `"a": 1`) {
+		t.Fatalf("prettyWriter output = %q, want pretty-printed JSON", out.String())
+	}
+}
